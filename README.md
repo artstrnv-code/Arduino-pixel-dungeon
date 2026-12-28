@@ -18,7 +18,7 @@
 Собрать прошивку:
 
 ```powershell
-zig build
+zig build -Drelease
 ```
 
 Файлы сборки появятся в `zig-out/bin/`.
@@ -26,7 +26,7 @@ zig build
 Загрузить прошивку через последовательный порт Arduino:
 
 ```powershell
-zig build upload -Dtty=COM6
+zig build upload -Dtty=COM6 -Drelease
 ```
 
 Замени `COM6` на порт своей платы. Если `-Dtty` не указан, сборка по умолчанию использует `COM6`. Команда прошивки запускает `avrdude` на скорости 115200 бод и предполагает, что на плате уже установлен совместимый serial bootloader (optiboot).
