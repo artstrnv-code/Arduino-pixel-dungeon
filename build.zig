@@ -1,6 +1,10 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
+    // Увеличенная Flash-карта нужна только для получения ELF при анализе
+    // прошивки, которая пока не помещается в ATmega328P. Такой ELF нельзя прошивать.
+    const analysis_elf = b.option(bool, "analysis-elf", "Собрать диагностический ELF с расширенной Flash-картой") orelse false;
+
     const target = b.resolveTargetQuery(.{
         .cpu_arch = .avr,
         .cpu_model = .{ .explicit = &std.Target.avr.cpu.atmega328p },
@@ -21,10 +25,17 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    exe.setLinkerScript(b.path("src/linker.ld"));
+    // Keep linker symbols in diagnostic ELF builds so elf_analyzer.py can
+    // distinguish functions and data from anonymous section bytes.
+    if (analysis_elf) exe.root_module.strip = false;
+
+    exe.setLinkerScript(b.path(if (analysis_elf) "src/linker_analysis.ld" else "src/linker.ld"));
     exe.bundle_compiler_rt = false;
 
     b.installArtifact(exe);
+
+    // Аналитическая сборка останавливается здесь: она не создаёт HEX и не добавляет upload.
+    if (analysis_elf) return;
 
     // Генерируем Intel HEX файл (вырезает виртуальные смещения 0x800000 из ELF)
     const hex = b.addObjCopy(exe.getEmittedBin(), .{

@@ -107,61 +107,6 @@ export fn memcpy(dest: [*]u8, src: [*]const u8, len: usize) callconv(.c) [*]u8 {
     return dest;
 }
 
-export fn __mulsi3(a_in: u32, b_in: u32) callconv(.c) u32 {
-    var a = a_in;
-    var b = b_in;
-    var res: u32 = 0;
-    while (b != 0) {
-        if ((b & 1) != 0) res +%= a;
-        a <<= 1;
-        b >>= 1;
-    }
-    return res;
-}
-
-export fn __udivmodqi4(num: u8, den: u8) callconv(.c) u16 {
-    var q: u8 = 0;
-    var r: u8 = num;
-    if (den != 0) while (r >= den) {
-        r -= den;
-        q += 1;
-    };
-    return (@as(u16, r) << 8) | q;
-}
-
-export fn __udivmodsi4(num: u32, den: u32, rem_p: ?*u32) callconv(.c) u32 {
-    var q: u32 = 0;
-    var r: u32 = 0;
-    var i: u6 = 32;
-    while (i > 0) {
-        i -= 1;
-        r = (r << 1) | ((num >> @intCast(i)) & 1);
-        if (r >= den) {
-            r -= den;
-            q |= (@as(u32, 1) << @intCast(i));
-        }
-    }
-    if (rem_p) |ptr| ptr.* = r;
-    return q;
-}
-
-export fn __divmodsi4(num: i32, den: i32, rem_p: ?*i32) callconv(.c) i32 {
-    const neg_num = num < 0;
-    const neg_den = den < 0;
-    const unum: u32 = if (neg_num) @bitCast(-%num) else @bitCast(num);
-    const uden: u32 = if (neg_den) @bitCast(-%den) else @bitCast(den);
-
-    var urem: u32 = 0;
-    const uq = __udivmodsi4(unum, uden, &urem);
-
-    if (rem_p) |ptr| {
-        const srem: i32 = @bitCast(urem);
-        ptr.* = if (neg_num) -%srem else srem;
-    }
-    const sq: i32 = @bitCast(uq);
-    return if (neg_num != neg_den) -%sq else sq;
-}
-
 export fn __udivmodhi4(num: u16, den: u16, rem_p: ?*u16) callconv(.c) u16 {
     var q: u16 = 0;
     var r: u16 = 0;
@@ -178,19 +123,3 @@ export fn __udivmodhi4(num: u16, den: u16, rem_p: ?*u16) callconv(.c) u16 {
     return q;
 }
 
-export fn __divmodhi4(num: i16, den: i16, rem_p: ?*i16) callconv(.c) i16 {
-    const neg_num = num < 0;
-    const neg_den = den < 0;
-    const unum: u16 = if (neg_num) @bitCast(-%num) else @bitCast(num);
-    const uden: u16 = if (neg_den) @bitCast(-%den) else @bitCast(den);
-
-    var urem: u16 = 0;
-    const uq = __udivmodhi4(unum, uden, &urem);
-
-    if (rem_p) |ptr| {
-        const srem: i16 = @bitCast(urem);
-        ptr.* = if (neg_num) -%srem else srem;
-    }
-    const sq: i16 = @bitCast(uq);
-    return if (neg_num != neg_den) -%sq else sq;
-}

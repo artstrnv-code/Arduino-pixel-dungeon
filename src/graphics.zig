@@ -63,7 +63,25 @@ pub const Sprite = enum(u8) {
     hud_search,
     hud_bag,
     ring,
+    dm100,
+    thief,
+    guard,
+    skeleton,
+    boss_tengu,
+    shopkeeper,
+    wandmaker,
+    bag_seeds,
+    bag_quiver,
+    bag_wands,
+    bag_scrolls,
+    corpse_dust,
+    tengu_mask,
+    bomb,
+    electric_plus,
+    electric_cross,
 };
+
+const packed_text = @import("compressed_text.zig");
 
 pub const TextId = enum(u8) {
     title,
@@ -195,6 +213,44 @@ pub const TextId = enum(u8) {
     it_ring_protection,
     it_ring_elements,
     it_ring_wealth,
+    it_seed_pouch,
+    it_quiver,
+    it_wand_holster,
+    it_scroll_holder,
+    it_corpse_dust,
+    it_tengu_mask,
+    mob_dm100,
+    mob_thief,
+    mob_guard,
+    mob_skeleton,
+    mob_tengu,
+    mob_shopkeeper,
+    mob_wandmaker,
+    d_dm100,
+    d_thief,
+    d_guard,
+    d_skeleton,
+    d_tengu,
+    shop_title,
+    shop_close,
+    shop_sold,
+    shop_no_gold,
+    shop_no_space,
+    shop_gold,
+    wand_title,
+    wand_intro,
+    wand_search,
+    wand_choose,
+    wand_done,
+    wand_full,
+    wand_plus,
+    wand_dust,
+    container_title,
+    container_take,
+    container_empty,
+    t_bomb,
+    t_electro,
+    win_mask,
 };
 
 inline fn flashByte(ptr: [*]const u8, offset: u16) u8 {
@@ -214,6 +270,89 @@ inline fn flashWord(ptr: [*]const u16, idx: u8) u16 {
     return (@as(u16, hi) << 8) | lo;
 }
 
+// Decode one character at a time so OLED text drawing does not keep a
+// 24-byte temporary line on the AVR stack.
+pub const TextReader = struct {
+    position: u16,
+    end: u16,
+    wanted_line: u8,
+    line: u8 = 0,
+    phrase_pos: u8 = 0,
+    in_phrase: bool = false,
+    emitted: u8 = 0,
+    finished: bool = false,
+
+    pub fn init(id: TextId) TextReader {
+        const text_index: usize = @intFromEnum(id);
+        const block = text_index / packed_text.strings_per_block;
+        const offsets: [*]const u16 = @ptrCast(&packed_text.block_offsets);
+        return .{
+            .position = flashWord(offsets, @intCast(block)),
+            .end = flashWord(offsets, @intCast(block + 1)),
+            .wanted_line = @intCast(text_index % packed_text.strings_per_block),
+        };
+    }
+
+    pub noinline fn next(self: *TextReader) ?u8 {
+        if (self.finished or self.emitted >= 24) return null;
+
+        const blob: [*]const u8 = @ptrCast(&packed_text.blob);
+        const dictionary_offsets: [*]const u8 = @ptrCast(&packed_text.dictionary_offsets);
+        const dictionary: [*]const u8 = @ptrCast(&packed_text.dictionary);
+        const dictionary_len: u8 = @intCast(packed_text.dictionary.len);
+        const phrase_count: u8 = @intCast(packed_text.dictionary_offsets.len);
+
+        while (self.position < self.end) {
+            if (self.in_phrase) {
+                if (self.phrase_pos >= dictionary_len) {
+                    self.finished = true;
+                    return null;
+                }
+                const ch = flashByte(dictionary, self.phrase_pos);
+                if (ch == 0) {
+                    self.in_phrase = false;
+                    continue;
+                }
+                self.phrase_pos += 1;
+                if (self.line == self.wanted_line) {
+                    self.emitted += 1;
+                    return ch;
+                }
+                continue;
+            }
+
+            const token = flashByte(blob, self.position);
+            self.position += 1;
+            if (token == 0) {
+                if (self.line == self.wanted_line) {
+                    self.finished = true;
+                    return null;
+                }
+                self.line += 1;
+                continue;
+            }
+            if (token < 0x80) {
+                if (self.line == self.wanted_line) {
+                    self.emitted += 1;
+                    return token;
+                }
+                continue;
+            }
+
+            const phrase_index = token & 0x7F;
+            if (phrase_index >= phrase_count) {
+                self.finished = true;
+                return null;
+            }
+            self.phrase_pos = flashByte(dictionary_offsets, phrase_index);
+            self.in_phrase = true;
+        }
+
+        self.finished = true;
+        return null;
+    }
+};
+
 pub inline fn focus_col(dx: u8) u8 {
     return switch (dx) {
         0, 7 => 0b11000011,
@@ -221,6 +360,17 @@ pub inline fn focus_col(dx: u8) u8 {
         else => 0,
     };
 }
+
+// Derived silhouettes keep only their XOR pixels and reuse their base at draw time.
+// With these patches, the three old 8-byte table entries become 18 patch bytes.
+const sprite_delta_data linksection(".text") = [_]u8{
+    // rat -> gnoll, rows 0..6
+    60, 30, 71, 98, 70, 104, 32,
+    // rat -> rat king, rows 2..5
+    5, 3, 7, 1,
+    // rogue -> shopkeeper, rows 0..6
+    76, 2, 4, 1, 4, 2, 76,
+};
 
 const sprite_table linksection(".text") = [_][8]u8{
     .{ 0, 0, 0, 0, 0, 0, 0, 0 }, // empty
@@ -269,11 +419,9 @@ const sprite_table linksection(".text") = [_][8]u8{
     .{ 0, 112, 136, 158, 136, 112, 0, 0 }, // potion
     .{ 60, 66, 90, 90, 66, 60, 0, 0 }, // scroll
     .{ 64, 32, 56, 60, 58, 40, 0, 0 }, // rat
-    .{ 124, 62, 127, 94, 124, 64, 32, 0 }, // gnoll
     .{ 118, 60, 126, 60, 118, 0, 0, 0 }, // crab
     .{ 20, 42, 28, 62, 28, 42, 20, 0 }, // fly
     .{ 96, 112, 120, 124, 120, 112, 96, 0 }, // slime
-    .{ 64, 32, 61, 63, 61, 41, 0, 0 }, // rat_king
     .{ 124, 130, 146, 130, 146, 130, 124, 0 }, // sad_ghost
     .{ 112, 248, 250, 254, 250, 248, 112, 0 }, // boss_goo
     .{ 165, 66, 36, 255, 36, 66, 165, 0 }, // blast
@@ -285,17 +433,62 @@ const sprite_table linksection(".text") = [_][8]u8{
     .{ 28, 34, 34, 28, 32, 64, 0, 0 }, // hud_search
     .{ 120, 132, 142, 142, 132, 120, 0, 0 }, // hud_bag
     .{ 60, 66, 129, 129, 66, 60, 0, 0 }, // ring
+    .{ 60, 126, 90, 126, 60, 102, 90, 0 }, // dm100
+    .{ 24, 60, 126, 90, 126, 24, 36, 0 }, // thief
+    .{ 126, 126, 90, 126, 60, 60, 36, 0 }, // guard
+    .{ 60, 66, 90, 126, 90, 66, 60, 0 }, // skeleton
+    .{ 60, 126, 90, 126, 126, 66, 60, 0 }, // boss_tengu
+    .{ 60, 66, 126, 90, 126, 66, 60, 0 }, // wandmaker
+    .{ 0, 60, 66, 90, 90, 66, 60, 0 }, // bag_seeds
+    .{ 0, 60, 66, 126, 126, 66, 60, 0 }, // bag_quiver
+    .{ 0, 60, 66, 90, 126, 66, 60, 0 }, // bag_wands
+    .{ 0, 60, 66, 126, 90, 66, 60, 0 }, // bag_scrolls
+    .{ 0, 24, 60, 126, 60, 24, 0, 0 }, // corpse_dust
+    .{ 60, 126, 219, 255, 219, 126, 60, 0 }, // tengu_mask
+    .{ 0, 60, 126, 255, 126, 60, 0, 0 }, // bomb
+    .{ 24, 24, 126, 24, 24, 0, 126, 0 }, // electric_plus
+    .{ 66, 36, 24, 24, 36, 66, 0, 0 }, // electric_cross
 };
 
-pub fn sprite_bytes(sp: Sprite) [8]u8 {
-    const base: u16 = @as(u16, @intFromEnum(sp)) * 8;
-    const p: [*]const u8 = @ptrCast(&sprite_table);
-    var res: [8]u8 = undefined;
-    var i: u8 = 0;
-    while (i < 8) : (i += 1) {
-        res[i] = flashByte(p, base + i);
+inline fn rawSpriteIndex(sp: Sprite) u16 {
+    const index: u16 = @intFromEnum(sp);
+    if (index > @intFromEnum(Sprite.shopkeeper)) return index - 3;
+    if (index > @intFromEnum(Sprite.rat_king)) return index - 2;
+    if (index > @intFromEnum(Sprite.gnoll)) return index - 1;
+    return index;
+}
+
+// Read one row directly from Flash. Derived sprites apply their XOR patch on
+// demand, so the OLED path never needs an eight-byte temporary sprite buffer.
+pub noinline fn sprite_byte(sp: Sprite, row: u8) u8 {
+    if (row >= 8) return 0;
+
+    var base_sprite = sp;
+    if (sp == .gnoll or sp == .rat_king) base_sprite = .rat;
+    if (sp == .shopkeeper) base_sprite = .rogue;
+
+    const table: [*]const u8 = @ptrCast(&sprite_table);
+    const base = rawSpriteIndex(base_sprite) * 8 + @as(u16, row);
+    var value = flashByte(table, base);
+
+    const patch: [*]const u8 = @ptrCast(&sprite_delta_data);
+    if (sp == .gnoll and row < 7) {
+        value ^= flashByte(patch, row);
+    } else if (sp == .rat_king and row >= 2 and row < 6) {
+        value ^= flashByte(patch, 7 + @as(u16, row - 2));
+    } else if (sp == .shopkeeper and row < 7) {
+        value ^= flashByte(patch, 11 + @as(u16, row));
     }
-    return res;
+    return value;
+}
+
+// Kept for callers that need a complete sprite; normal rendering streams rows
+// with sprite_byte() and does not allocate this array.
+pub fn sprite_bytes(sp: Sprite) [8]u8 {
+    var result: [8]u8 = undefined;
+    var row: u8 = 0;
+    while (row < 8) : (row += 1) result[row] = sprite_byte(sp, row);
+    return result;
 }
 
 const font_alnum linksection(".text") = [_][5]u8{
@@ -339,37 +532,42 @@ const font_alnum linksection(".text") = [_][5]u8{
     .{ 97, 81, 73, 69, 67 },
 };
 
-pub fn glyph(ch: u8) [5]u8 {
+pub noinline fn glyph_byte(ch: u8, col: u8) u8 {
+    if (col >= 5) return 0;
+
+    var glyph_index: u8 = 0;
     if (ch >= '0' and ch <= '9') {
-        const base: u16 = @as(u16, ch - '0') * 5;
-        const p: [*]const u8 = @ptrCast(&font_alnum);
-        var res: [5]u8 = undefined;
-        var i: u8 = 0;
-        while (i < 5) : (i += 1) res[i] = flashByte(p, base + i);
-        return res;
+        glyph_index = ch - '0';
+    } else if (ch >= 'A' and ch <= 'Z') {
+        glyph_index = ch - 'A' + 10;
+    } else {
+        return switch (ch) {
+            ':' => if (col == 1 or col == 2) 54 else 0,
+            '-' => 8,
+            '+' => if (col == 2) 62 else 8,
+            '/' => switch (col) { 0 => 32, 1 => 16, 2 => 8, 3 => 4, else => 2 },
+            '<' => switch (col) { 0 => 8, 1 => 20, 2 => 34, 3 => 65, else => 0 },
+            '>' => switch (col) { 0 => 0, 1 => 65, 2 => 34, 3 => 20, else => 8 },
+            '.' => if (col == 1 or col == 2) 96 else 0,
+            '!' => if (col == 2) 95 else 0,
+            '?' => switch (col) { 0 => 2, 1 => 1, 2 => 81, 3 => 9, else => 6 },
+            else => 0,
+        };
     }
-    if (ch >= 'A' and ch <= 'Z') {
-        const base: u16 = (@as(u16, ch - 'A') + 10) * 5;
-        const p: [*]const u8 = @ptrCast(&font_alnum);
-        var res: [5]u8 = undefined;
-        var i: u8 = 0;
-        while (i < 5) : (i += 1) res[i] = flashByte(p, base + i);
-        return res;
-    }
-    return switch (ch) {
-        ':' => .{ 0, 54, 54, 0, 0 },
-        '-' => .{ 8, 8, 8, 8, 8 },
-        '+' => .{ 8, 8, 62, 8, 8 },
-        '/' => .{ 32, 16, 8, 4, 2 },
-        '<' => .{ 8, 20, 34, 65, 0 },
-        '>' => .{ 0, 65, 34, 20, 8 },
-        '.' => .{ 0, 96, 96, 0, 0 },
-        '!' => .{ 0, 0, 95, 0, 0 },
-        '?' => .{ 2, 1, 81, 9, 6 },
-        else => .{ 0, 0, 0, 0, 0 },
-    };
+
+    const base: u16 = @as(u16, glyph_index) * 5 + @as(u16, col);
+    const p: [*]const u8 = @ptrCast(&font_alnum);
+    return flashByte(p, base);
 }
 
+pub fn glyph(ch: u8) [5]u8 {
+    var result: [5]u8 = undefined;
+    var col: u8 = 0;
+    while (col < 5) : (col += 1) result[col] = glyph_byte(ch, col);
+    return result;
+}
+
+// Source strings for pack_text.py. Runtime reads the generated dictionary-coded table below.
 const raw_strings = [_][]const u8{
     "PIXEL DUNGEON",
     "WARRIOR",
@@ -396,7 +594,7 @@ const raw_strings = [_][]const u8{
     "MAGIC STAFF",
     "CLOAK + 5X5 SRCH",
     "SPIRIT BOW",
-    "GOO DEFEATED!",
+    "TENGU DEFEATED!",
     "YOU DIED...",
     "RESTART",
     "SAD GHOST",
@@ -500,32 +698,53 @@ const raw_strings = [_][]const u8{
     "RING PROTECT",
     "RING ELEMENTS",
     "RING WEALTH",
+    "SEED POUCH",
+    "MISSILE QUIVER",
+    "WAND HOLSTER",
+    "SCROLL HOLDER",
+    "CORPSE DUST",
+    "TENGU MASK",
+    "DM-100",
+    "THIEF",
+    "PRISON GUARD",
+    "SKELETON",
+    "TENGU",
+    "SHOPKEEPER",
+    "WANDMAKER",
+    "RANGED LIGHTNING",
+    "ATTACKS AND FLEES",
+    "PULLS YOU CLOSE",
+    "BONE BLAST 3X3",
+    "SHURIKENS + TRAPS",
+    "SHOP",
+    "CLOSE",
+    "SOLD",
+    "NEED MORE GOLD",
+    "BAG IS FULL",
+    "GOLD:",
+    "WANDMAKER",
+    "BRING CORPSE DUST",
+    "SKELETONS DROP IT",
+    "CHOOSE WAND +1",
+    "THANK YOU",
+    "FREE A BAG SLOT",
+    "+1",
+    "CORPSE DUST:",
+    "CONTAINER",
+    "TAKE ITEM",
+    "EMPTY",
+    "BOMB 5X5",
+    "ELECTRIC TRAP",
+    "MASK OBTAINED",
 };
 
-const PackedStrings = blk: {
-    @setEvalBranchQuota(20000);
-    var total_len: usize = 0;
-    for (raw_strings) |s| total_len += s.len + 1;
-
-    var buf: [total_len]u8 = undefined;
-    var offs: [raw_strings.len]u16 = undefined;
-    var pos: usize = 0;
-    for (raw_strings, 0..) |s, i| {
-        offs[i] = @intCast(pos);
-        for (s) |c| {
-            buf[pos] = c;
-            pos += 1;
-        }
-        buf[pos] = 0;
-        pos += 1;
+pub fn decodeText(id: TextId, out: *[24]u8) u8 {
+    out.* = @splat(0);
+    var length: u8 = 0;
+    var reader = TextReader.init(id);
+    while (reader.next()) |ch| {
+        out[length] = ch;
+        length += 1;
     }
-    break :blk .{ .blob = buf, .offsets = offs };
-};
-
-const text_blob linksection(".text") = PackedStrings.blob;
-const text_offsets linksection(".text") = PackedStrings.offsets;
-
-pub fn textChar(id: TextId, idx: u8) u8 {
-    const off = flashWord(@ptrCast(&text_offsets), @intFromEnum(id));
-    return flashByte(@ptrCast(&text_blob), off + idx);
+    return length;
 }

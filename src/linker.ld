@@ -1,6 +1,7 @@
+/* Reserve the upper 512 bytes for the Uno R3 Optiboot bootloader. */
 MEMORY
 {
-    flash (rx) : ORIGIN = 0, LENGTH = 32K
+    flash (rx) : ORIGIN = 0, LENGTH = 32256
     ram (rw!x) : ORIGIN = 0x800100, LENGTH = 2K
 }
 

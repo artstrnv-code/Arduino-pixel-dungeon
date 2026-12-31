@@ -2,9 +2,12 @@
 
 const gfx = @import("graphics.zig");
 
-pub const MAP_W: i16 = 24;
-pub const MAP_H: i16 = 15;
+// Map and viewport coordinates fit in a signed byte; hash inputs stay i16 so
+// the seed mixing keeps its original range and behavior.
+pub const MAP_W: i8 = 24;
+pub const MAP_H: i8 = 15;
 pub const MAX_ROOMS: usize = 6;
+pub const MAX_FLOORS: u8 = 10;
 
 pub const Room = struct {
     x0: i8 = 0,
@@ -12,29 +15,29 @@ pub const Room = struct {
     w: i8 = 0,
     h: i8 = 0,
 
-    pub inline fn cx(self: Room) i16 {
-        return @as(i16, self.x0) + (@as(i16, self.w) >> 1);
+    pub inline fn cx(self: Room) i8 {
+        return @as(i8, self.x0) + (@as(i8, self.w) >> 1);
     }
 
-    pub inline fn cy(self: Room) i16 {
-        return @as(i16, self.y0) + (@as(i16, self.h) >> 1);
+    pub inline fn cy(self: Room) i8 {
+        return @as(i8, self.y0) + (@as(i8, self.h) >> 1);
     }
 
-    pub inline fn contains(self: Room, wx: i16, wy: i16) bool {
-        return wx >= self.x0 and wx < @as(i16, self.x0) + self.w and
-            wy >= self.y0 and wy < @as(i16, self.y0) + self.h;
+    pub fn contains(self: Room, wx: i8, wy: i8) bool {
+        return wx >= self.x0 and wx < @as(i8, self.x0) + self.w and
+            wy >= self.y0 and wy < @as(i8, self.y0) + self.h;
     }
 
-    pub inline fn onWallRing(self: Room, wx: i16, wy: i16) bool {
-        const x1 = @as(i16, self.x0) + self.w;
-        const y1 = @as(i16, self.y0) + self.h;
-        const in_x = (wx >= @as(i16, self.x0) - 1 and wx <= x1);
-        const in_y = (wy >= @as(i16, self.y0) - 1 and wy <= y1);
+    pub fn onWallRing(self: Room, wx: i8, wy: i8) bool {
+        const x1 = @as(i8, self.x0) + self.w;
+        const y1 = @as(i8, self.y0) + self.h;
+        const in_x = (wx >= @as(i8, self.x0) - 1 and wx <= x1);
+        const in_y = (wy >= @as(i8, self.y0) - 1 and wy <= y1);
         return in_x and in_y and !self.contains(wx, wy);
     }
 };
 
-pub fn getRoom(fl: u8, seed: u16, idx: usize) Room {
+pub noinline fn getRoom(fl: u8, seed: u16, idx: usize) Room {
     if (fl == 5) {
         return switch (idx) {
             0 => .{ .x0 = 2, .y0 = 2, .w = 4, .h = 4 },
@@ -42,6 +45,11 @@ pub fn getRoom(fl: u8, seed: u16, idx: usize) Room {
             2 => .{ .x0 = 2, .y0 = 9, .w = 4, .h = 4 },
             else => .{ .x0 = 2, .y0 = 2, .w = 3, .h = 3 },
         };
+    }
+
+    // The merchant needs a wider fixed room so every listed item has a cell.
+    if (fl == 6 and idx == 5) {
+        return .{ .x0 = 1, .y0 = 7, .w = 7, .h = 6 };
     }
 
     const idx8: u8 = @intCast(idx);
@@ -57,8 +65,20 @@ pub fn getRoom(fl: u8, seed: u16, idx: usize) Room {
     const rh: u8 = 3 + @as(u8, @intCast((h >> 2) & 1));
     const max_ox: u8 = 6 - rw;
     const max_oy: u8 = 5 - rh;
-    const ox: i8 = if (max_ox > 0) @intCast(@as(u8, @intCast((h >> 4) & 3)) % (max_ox + 1)) else 0;
-    const oy: i8 = if (max_oy > 0) @intCast(@as(u8, @intCast((h >> 6) & 3)) % (max_oy + 1)) else 0;
+    const roll_x: u8 = @intCast((h >> 4) & 3);
+    const roll_y: u8 = @intCast((h >> 6) & 3);
+    // Both rolls are in 0..3. Spell out the tiny modulo domains so AVR does
+    // not need a general runtime division for a room offset.
+    const ox: i8 = switch (max_ox) {
+        0 => 0,
+        1 => @intCast(roll_x & 1),
+        2 => @intCast(if (roll_x == 3) 0 else roll_x),
+        else => @intCast(roll_x),
+    };
+    const oy: i8 = if (max_oy == 1)
+        @intCast(roll_y & 1)
+    else
+        @intCast(if (roll_y == 3) 0 else roll_y);
 
     return .{
         .x0 = sec_x + ox,
@@ -68,30 +88,34 @@ pub fn getRoom(fl: u8, seed: u16, idx: usize) Room {
     };
 }
 
-pub fn startXY(fl: u8, seed: u16) struct { x: i16, y: i16 } {
+pub fn startXY(fl: u8, seed: u16) struct { x: i8, y: i8 } {
+    if (fl == 10) return .{ .x = 3, .y = 7 };
     const r0 = getRoom(fl, seed, 0);
     return .{ .x = r0.cx(), .y = r0.cy() };
 }
 
-pub fn stairsDownXY(fl: u8, seed: u16) struct { x: i16, y: i16 } {
+pub fn stairsDownXY(fl: u8, seed: u16) struct { x: i8, y: i8 } {
     if (fl == 5) return .{ .x = 15, .y = 7 };
+    if (fl == 10) return .{ .x = 3, .y = 7 };
     const r4 = getRoom(fl, seed, 4);
     return .{ .x = r4.cx(), .y = r4.cy() };
 }
 
-// 90 байт SRAM:
+// 90 байт битовых карт SRAM и режим расширенной арены:
 // altered: открытые двери, вытоптанная трава, подобранный лут, сработавшие ловушки
 // revealed: выращенная трава + раскрытые поиском секретные двери и ловушки
 pub const FloorState = struct {
     altered: [45]u8 = @splat(0),
     revealed: [45]u8 = @splat(0),
+    tengu_arena_expanded: bool = false,
 
     pub fn reset(self: *FloorState) void {
         @memset(&self.altered, 0);
         @memset(&self.revealed, 0);
+        self.tengu_arena_expanded = false;
     }
 
-    inline fn bitIndex(wx: i16, wy: i16) ?struct { byte: u8, mask: u8 } {
+    fn bitIndex(wx: i8, wy: i8) ?struct { byte: u8, mask: u8 } {
         if (wx < 0 or wy < 0 or wx >= MAP_W or wy >= MAP_H) return null;
         const y8: u16 = @intCast(wy);
         const x8: u16 = @intCast(wx);
@@ -102,27 +126,27 @@ pub const FloorState = struct {
         };
     }
 
-    pub fn isAltered(self: *const FloorState, wx: i16, wy: i16) bool {
+    pub fn isAltered(self: *const FloorState, wx: i8, wy: i8) bool {
         const bi = bitIndex(wx, wy) orelse return false;
         return (self.altered[bi.byte] & bi.mask) != 0;
     }
 
-    pub fn setAltered(self: *FloorState, wx: i16, wy: i16) void {
+    pub fn setAltered(self: *FloorState, wx: i8, wy: i8) void {
         const bi = bitIndex(wx, wy) orelse return;
         self.altered[bi.byte] |= bi.mask;
     }
 
-    pub fn isRevealed(self: *const FloorState, wx: i16, wy: i16) bool {
+    pub fn isRevealed(self: *const FloorState, wx: i8, wy: i8) bool {
         const bi = bitIndex(wx, wy) orelse return false;
         return (self.revealed[bi.byte] & bi.mask) != 0;
     }
 
-    pub fn setRevealed(self: *FloorState, wx: i16, wy: i16) void {
+    pub fn setRevealed(self: *FloorState, wx: i8, wy: i8) void {
         const bi = bitIndex(wx, wy) orelse return;
         self.revealed[bi.byte] |= bi.mask;
     }
 
-    pub fn addGrownGrass(self: *FloorState, wx: i16, wy: i16) void {
+    pub fn addGrownGrass(self: *FloorState, wx: i8, wy: i8) void {
         const bi = bitIndex(wx, wy) orelse return;
         self.revealed[bi.byte] |= bi.mask;
         self.altered[bi.byte] &= ~bi.mask;
@@ -173,6 +197,12 @@ pub const ItemKind = enum(u8) {
     ring_protection,
     ring_elements,
     ring_wealth,
+    seed_pouch,
+    missile_quiver,
+    wand_holster,
+    scroll_holder,
+    corpse_dust,
+    tengu_mask,
 };
 
 pub inline fn isSeed(k: ItemKind) bool {
@@ -195,7 +225,7 @@ pub inline fn isRing(k: ItemKind) bool {
         @intFromEnum(k) <= @intFromEnum(ItemKind.ring_wealth);
 }
 
-pub fn hash2d(x: i16, y: i16, seed: u16) u16 {
+pub noinline fn hash2d(x: i16, y: i16, seed: u16) u16 {
     var h: u16 = @bitCast(x *% 3747 +% y *% 6682 +% @as(i16, @bitCast(seed)));
     h ^= h >> 7;
     h *%= 2246;
@@ -203,14 +233,24 @@ pub fn hash2d(x: i16, y: i16, seed: u16) u16 {
     return h;
 }
 
-inline fn onLCorridor(x1: i16, y1: i16, x2: i16, y2: i16, wx: i16, wy: i16) bool {
+fn onLCorridor(x1: i8, y1: i8, x2: i8, y2: i8, wx: i8, wy: i8) bool {
     if (wy == y1 and wx >= @min(x1, x2) and wx <= @max(x1, x2)) return true;
     if (wx == x2 and wy >= @min(y1, y2) and wy <= @max(y1, y2)) return true;
     return false;
 }
 
-pub fn rawTile(fl: u8, wx: i16, wy: i16, seed: u16) gfx.Sprite {
+pub fn rawTile(fl: u8, wx: i8, wy: i8, seed: u16) gfx.Sprite {
+    return rawTileMode(fl, wx, wy, seed, false);
+}
+
+pub fn rawTileMode(fl: u8, wx: i8, wy: i8, seed: u16, arena_expanded: bool) gfx.Sprite {
     if (wx <= 0 or wy <= 0 or wx >= MAP_W - 1 or wy >= MAP_H - 1) return .wall;
+
+    if (fl == 10) {
+        if (wx == 3 and wy == 7) return .stairs_up;
+        if (arena_expanded) return .floor;
+        return if (wx >= 2 and wx <= 9 and wy >= 4 and wy <= 10) .floor else .wall;
+    }
 
     if (fl == 5) {
         const r0 = getRoom(5, seed, 0);
@@ -223,8 +263,9 @@ pub fn rawTile(fl: u8, wx: i16, wy: i16, seed: u16) gfx.Sprite {
             if ((wx == r2.x0 or wx == r2.x0 + r2.w - 1) and (wy == r2.y0 or wy == r2.y0 + r2.h - 1)) return .chest;
             return .floor;
         }
+        if (wx == 15 and wy == 7) return .stairs_down;
         if (r1.contains(wx, wy)) {
-            const h = hash2d(wx, wy, seed ^ 0x55AA);
+            const h = hash2d(@as(i16, wx), @as(i16, wy), seed ^ 0x55AA);
             if ((h & 7) == 0) return .water;
             if ((h & 15) == 3) return .grass_high;
             return .floor;
@@ -238,6 +279,7 @@ pub fn rawTile(fl: u8, wx: i16, wy: i16, seed: u16) gfx.Sprite {
         return .wall;
     }
 
+    const dew_idx: usize = if ((seed & 1) == 0) 1 else 3;
     var idx: usize = 0;
     while (idx < MAX_ROOMS) : (idx += 1) {
         const rm = getRoom(fl, seed, idx);
@@ -255,23 +297,25 @@ pub fn rawTile(fl: u8, wx: i16, wy: i16, seed: u16) gfx.Sprite {
             if (wx == rcx and wy == rcy) {
                 if (fl == 2) return .rose;
                 if (fl == 1 or fl == 4) return .key;
+                if (fl == 7) return .floor;
                 return .alchemy_pot;
             }
             if (fl == 4 and wx == rm.x0 and wy == rm.y0) return .alchemy_pot;
         }
 
         if (idx == 5) {
+            if (fl == 6) return .floor;
             if (wx == rcx and wy == rcy) return .chest;
             if (wx == rm.x0 and wy == rm.y0) return .ration;
             if (wx == rm.x0 + rm.w - 1 and wy == rm.y0 + rm.h - 1) return .gold;
             return .floor;
         }
 
-        if (fl == 1 and idx == (if ((seed & 1) == 0) 1 else 3) and wx == rcx and wy == rcy) {
+        if (fl == 1 and idx == dew_idx and wx == rcx and wy == rcy) {
             return .dew_vial;
         }
 
-        const chash = hash2d(wx, wy, seed +% @as(u16, fl) * 17);
+        const chash = hash2d(@as(i16, wx), @as(i16, wy), seed +% @as(u16, fl) * 17);
         if (wx == rcx and wy == rcy) {
             if ((chash & 15) == 0) return .ring;
             return switch (@as(u8, @intCast(chash & 7))) {
@@ -312,7 +356,7 @@ pub fn rawTile(fl: u8, wx: i16, wy: i16, seed: u16) gfx.Sprite {
 
     if (on_corr) {
         if (r5.onWallRing(wx, wy)) {
-            return if (fl == 2 or fl == 3) .secret_door else .door_locked;
+            return if (fl == 2 or fl == 3) .secret_door else if (fl == 6) .door_closed else .door_locked;
         }
         var r_idx: usize = 0;
         while (r_idx < 5) : (r_idx += 1) {
@@ -324,10 +368,14 @@ pub fn rawTile(fl: u8, wx: i16, wy: i16, seed: u16) gfx.Sprite {
     return .wall;
 }
 
-pub fn tileAt(fl: u8, wx: i16, wy: i16, seed: u16, state: *const FloorState) gfx.Sprite {
-    const raw = rawTile(fl, wx, wy, seed);
+// Tile state is resolved from many gameplay and drawing paths. Keep one shared
+// implementation instead of copying the resolver into each caller.
+pub noinline fn tileAt(fl: u8, wx: i8, wy: i8, seed: u16, state: *const FloorState) gfx.Sprite {
+    const raw = rawTileMode(fl, wx, wy, seed, state.tengu_arena_expanded);
     const altered = state.isAltered(wx, wy);
     const rev = state.isRevealed(wx, wy);
+
+    if (isFloorPickup(raw)) return if (altered) .floor else raw;
 
     if (raw == .floor and rev) {
         return if (altered) .grass_trampled else .grass_high;
@@ -338,7 +386,6 @@ pub fn tileAt(fl: u8, wx: i16, wy: i16, seed: u16, state: *const FloorState) gfx
         .secret_door => if (altered) .door_open else if (rev) .door_closed else .wall,
         .trap_fire, .trap_poison => if (altered) .floor else if (rev) raw else .floor,
         .grass_high => if (altered) .grass_trampled else .grass_high,
-        .chest, .ration, .meat_raw, .dew, .dew_vial, .ring, .key, .potion, .scroll, .rose, .gold => if (altered) .floor else raw,
         else => raw,
     };
 }
@@ -350,22 +397,32 @@ pub inline fn isWalkable(sp: gfx.Sprite) bool {
     };
 }
 
-pub fn rollSeed(fl: u8, wx: i16, wy: i16, seed: u16) ItemKind {
-    const h = hash2d(wx * 5, wy * 9, seed +% @as(u16, fl) * 41);
+// Shared classification for loose loot: rendering hides picked-up instances,
+// and revisiting a floor restores the same cells as already altered.
+pub noinline fn isFloorPickup(sp: gfx.Sprite) bool {
+    return switch (sp) {
+        .chest, .ration, .meat_raw, .dew, .dew_vial, .ring, .key, .potion, .scroll, .rose, .gold => true,
+        else => false,
+    };
+}
+
+pub fn rollSeed(fl: u8, wx: i8, wy: i8, seed: u16) ItemKind {
+    const h = hash2d(@as(i16, wx) * 5, @as(i16, wy) * 9, seed +% @as(u16, fl) * 41);
     return @enumFromInt(@intFromEnum(ItemKind.seed_fire) + @as(u8, @intCast(h & 3)));
 }
 
-pub fn rollGroundItem(fl: u8, wx: i16, wy: i16, seed: u16, is_potion: bool) ItemKind {
-    const h = hash2d(wx * 7, wy * 11, seed +% @as(u16, fl) * 23);
-    const idx: u8 = @as(u8, @intCast(h & 7)) % 6;
+pub fn rollGroundItem(fl: u8, wx: i8, wy: i8, seed: u16, is_potion: bool) ItemKind {
+    const h = hash2d(@as(i16, wx) * 7, @as(i16, wy) * 11, seed +% @as(u16, fl) * 23);
+    const roll: u8 = @intCast(h & 7);
+    const idx: u8 = if (roll >= 6) roll - 6 else roll;
     return if (is_potion)
         @enumFromInt(@intFromEnum(ItemKind.pot_heal) + idx)
     else
         @enumFromInt(@intFromEnum(ItemKind.scr_upgrade) + idx);
 }
 
-pub fn rollChestLoot(fl: u8, wx: i16, wy: i16, seed: u16, is_vault: bool) ItemKind {
-    const h = hash2d(wx * 3, wy * 5, seed +% @as(u16, fl) * 31);
+pub fn rollChestLoot(fl: u8, wx: i8, wy: i8, seed: u16, is_vault: bool) ItemKind {
+    const h = hash2d(@as(i16, wx) * 3, @as(i16, wy) * 5, seed +% @as(u16, fl) * 31);
     const r: u8 = @intCast(h & 7);
     if (is_vault) {
         return switch (r) {
@@ -391,8 +448,8 @@ pub fn rollChestLoot(fl: u8, wx: i16, wy: i16, seed: u16, is_vault: bool) ItemKi
     };
 }
 
-pub fn rollRing(fl: u8, wx: i16, wy: i16, seed: u16) ItemKind {
-    const h = hash2d(wx * 13, wy * 17, seed +% @as(u16, fl) * 47);
+pub fn rollRing(fl: u8, wx: i8, wy: i8, seed: u16) ItemKind {
+    const h = hash2d(@as(i16, wx) * 13, @as(i16, wy) * 17, seed +% @as(u16, fl) * 47);
     const idx: u8 = @intCast(h % 5);
     return @enumFromInt(@intFromEnum(ItemKind.ring_agility) + idx);
 }

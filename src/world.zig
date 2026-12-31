@@ -17,7 +17,23 @@ pub const ItemSlot = struct {
     upgrade: u8 = 0,
 };
 
+// Store the price class in the upper two bits and ItemKind in the lower six.
+// The five sale states live in one mask on World instead of one bool per slot.
+const ShopPriceClass = enum(u2) {
+    ration = 0, // 5 * floor
+    scroll = 1, // 15 * floor
+    potion = 2, // 20 * floor
+    bag = 3, // 30 * floor
+};
+
+comptime {
+    if (@intFromEnum(gen.ItemKind.tengu_mask) > 0x3F) {
+        @compileError("Shop item kind no longer fits in the lower six ID bits");
+    }
+}
+
 pub const INV_SIZE: usize = 6;
+pub const SHOP_SIZE: usize = 5;
 
 pub const World = struct {
     seed: u16 = 0x1337,
@@ -25,9 +41,9 @@ pub const World = struct {
     hero: HeroClass = .warrior,
 
     floor: u8 = 1,
-    visited_floors: u8 = 0,
-    px: i16 = 3,
-    py: i16 = 3,
+    visited_floors: u16 = 0,
+    px: i8 = 3,
+    py: i8 = 3,
 
     hp: u8 = 20,
     max_hp: u8 = 20,
@@ -58,6 +74,18 @@ pub const World = struct {
 
     ghost_done: bool = false,
     ghost_dialog: bool = false,
+    shop_dialog: bool = false,
+    wand_dialog: bool = false,
+    wand_quest_accepted: bool = false,
+    wand_reward_claimed: bool = false,
+    corpse_dust_owed: bool = false,
+    corpse_dust_pending: bool = false,
+    goo_defeated: bool = false,
+    tengu_phase: u8 = 1,
+    tengu_defeated: bool = false,
+    has_tengu_mask: bool = false,
+    shop_notice: u8 = 0,
+    wand_notice: u8 = 0,
 
     // Два настраиваемых быстрых слота HUD (индекс в bag 0..5 или 255 = экипированное оружие/посох/лук)
     quick1: u8 = 2,
@@ -68,16 +96,23 @@ pub const World = struct {
     ring: ItemSlot = .{},
     has_seal: bool = false,
     bag: [INV_SIZE]ItemSlot = @splat(.{}),
+    container_kind: gen.ItemKind = .none,
+    container_items: [INV_SIZE]ItemSlot = @splat(.{}),
+    shop_stock: [SHOP_SIZE]u8 = @splat(0),
+    shop_for_sale: u8 = 0,
 
     auto_walking: bool = false,
-    goal_x: i16 = 3,
-    goal_y: i16 = 3,
+    goal_x: i8 = 3,
+    goal_y: i8 = 3,
 
     aiming: bool = false,
     aim_slot: usize = 0,
-    aim_x: i16 = 0,
-    aim_y: i16 = 0,
+    aim_x: i8 = 0,
+    aim_y: i8 = 0,
     blast_timer: u8 = 0,
+    skeleton_blast_timer: u8 = 0,
+    skeleton_blast_x: i8 = 0,
+    skeleton_blast_y: i8 = 0,
 
     game_over: bool = false,
     victory: bool = false,
@@ -86,7 +121,9 @@ pub const World = struct {
     floor_state: gen.FloorState = .{},
     enemies: mob.EnemyPool = .{},
 
-    pub fn initRun(self: *World, hero: HeroClass, seed: u16) void {
+    // Prepare run state only. The caller enters the first floor after this
+    // frame returns, keeping floor generation off the initialization stack.
+    pub noinline fn initRunState(self: *World, hero: HeroClass, seed: u16) void {
         self.seed = seed;
         self.rng = seed ^ 0xACE1;
         self.hero = hero;
@@ -104,75 +141,111 @@ pub const World = struct {
         self.seal_shield = 0;
         self.cloak_charges = 0;
         self.defending = false;
+        self.gas_x = 0;
+        self.gas_y = 0;
         self.gas_turns = 0;
+        self.plant_x = 0;
+        self.plant_y = 0;
         self.plant_kind = .none;
         self.ghost_done = false;
         self.ghost_dialog = false;
+        self.shop_dialog = false;
+        self.wand_dialog = false;
+        self.wand_quest_accepted = false;
+        self.wand_reward_claimed = false;
+        self.corpse_dust_owed = false;
+        self.corpse_dust_pending = false;
+        self.goo_defeated = false;
+        self.tengu_phase = 1;
+        self.tengu_defeated = false;
+        self.has_tengu_mask = false;
+        self.shop_notice = 0;
+        self.wand_notice = 0;
         self.auto_walking = false;
+        self.goal_x = 0;
+        self.goal_y = 0;
         self.aiming = false;
+        self.aim_slot = 0;
+        self.aim_x = 0;
+        self.aim_y = 0;
         self.blast_timer = 0;
+        self.skeleton_blast_timer = 0;
+        self.skeleton_blast_x = 0;
+        self.skeleton_blast_y = 0;
         self.game_over = false;
         self.victory = false;
         self.turn = 0;
 
         self.rot_a = if ((seed & 1) == 0) 1 else 5;
-        self.rot_b = @intCast(((seed >> 1) & 7) % 6);
+        const rot_roll: u8 = @intCast((seed >> 1) & 7);
+        self.rot_b = if (rot_roll >= 6) rot_roll - 6 else rot_roll;
         self.id_potions = 0;
         self.id_scrolls = 0;
 
         for (&self.bag) |*slot| slot.* = .{};
+        for (&self.container_items) |*slot| slot.* = .{};
+        self.container_kind = .none;
+        self.initShopStock();
         self.bag[0] = .{ .kind = .ration, .count = 1 };
         self.quick2 = 1;
+        // All heroes start with the same basic armor and default seal state.
+        self.max_hp = 20;
+        self.hp = 20;
+        self.has_seal = false;
+        self.armor = .{ .kind = .armor_cloth, .count = 1, .upgrade = 0 };
+
+        // Share the repeated slot setup across heroes; keep only class-specific
+        // values in compact switches and one small follow-up effect branch.
+        const starting_hp: u8 = if (hero == .warrior) 22 else if (hero == .mage) 18 else 20;
+        const weapon_kind: gen.ItemKind = switch (hero) {
+            .warrior => .sword,
+            .mage => .wand_missile,
+            .rogue => .dagger,
+            .huntress => .bow,
+        };
+        const bag_kind: gen.ItemKind = switch (hero) {
+            .warrior => .stone,
+            .mage, .huntress => .wand_regrowth,
+            .rogue => .cloak,
+        };
+        const bag_count: u8 = if (hero == .warrior or hero == .mage) 3 else if (hero == .rogue) 4 else 2;
+        self.max_hp = starting_hp;
+        self.hp = starting_hp;
+        self.has_seal = hero == .warrior;
+        self.seal_shield = if (hero == .warrior) 3 else 0;
+        self.cloak_charges = if (hero == .rogue) 4 else 0;
+        self.weapon = .{
+            .kind = weapon_kind,
+            .count = if (hero == .mage) 4 else 1,
+            .upgrade = 0,
+        };
+        self.bag[2] = .{
+            .kind = bag_kind,
+            .count = bag_count,
+            .upgrade = 0,
+        };
+        self.quick1 = if (hero == .mage or hero == .huntress) 255 else 2;
+
         switch (hero) {
             .warrior => {
-                self.max_hp = 22;
-                self.hp = 22;
-                self.has_seal = true;
-                self.seal_shield = 3;
-                self.weapon = .{ .kind = .sword, .count = 1, .upgrade = 0 };
-                self.armor = .{ .kind = .armor_cloth, .count = 1, .upgrade = 0 };
-                self.bag[2] = .{ .kind = .stone, .count = 3 };
-                self.quick1 = 2;
                 self.markPotionId(.pot_heal);
             },
             .mage => {
-                self.max_hp = 18;
-                self.hp = 18;
-                self.has_seal = false;
-                self.weapon = .{ .kind = .wand_missile, .count = 4, .upgrade = 0 };
-                self.armor = .{ .kind = .armor_cloth, .count = 1, .upgrade = 0 };
-                self.bag[2] = .{ .kind = .wand_regrowth, .count = 3 };
-                self.quick1 = 255;
                 self.markScrollId(.scr_ident);
             },
             .rogue => {
-                self.max_hp = 20;
-                self.hp = 20;
-                self.has_seal = false;
-                self.cloak_charges = 4;
-                self.weapon = .{ .kind = .dagger, .count = 1, .upgrade = 0 };
-                self.armor = .{ .kind = .armor_cloth, .count = 1, .upgrade = 0 };
-                self.bag[2] = .{ .kind = .cloak, .count = 4 };
-                self.quick1 = 2;
                 self.markPotionId(.pot_invis);
             },
             .huntress => {
-                self.max_hp = 20;
-                self.hp = 20;
-                self.has_seal = false;
-                self.weapon = .{ .kind = .bow, .count = 1, .upgrade = 0 };
-                self.armor = .{ .kind = .armor_cloth, .count = 1, .upgrade = 0 };
-                self.bag[2] = .{ .kind = .wand_regrowth, .count = 2 };
-                self.quick1 = 255;
                 self.markPotionId(.pot_flame);
             },
         }
-
-        self.enterFloor(1, false);
     }
 
-    pub fn enterFloor(self: *World, fl: u8, from_below: bool) void {
-        const fl_bit: u8 = @as(u8, 1) << @intCast(fl & 7);
+    // Reset and place the hero without spawning enemies. Startup calls this
+    // separately so enemy placement does not share the initialization frame.
+    pub noinline fn prepareFloor(self: *World, fl: u8, from_below: bool) void {
+        const fl_bit: u16 = @as(u16, 1) << @intCast(fl & 15);
         const already_visited = (self.visited_floors & fl_bit) != 0;
         self.visited_floors |= fl_bit;
 
@@ -182,23 +255,20 @@ pub const World = struct {
         self.gas_turns = 0;
         self.plant_kind = .none;
         self.floor_state.reset();
+        self.floor_state.tengu_arena_expanded = fl == 10 and self.tengu_phase >= 2;
 
         if (already_visited) {
-            var wy: i16 = 1;
+            var wy: i8 = 1;
             while (wy < gen.MAP_H - 1) : (wy += 1) {
-                var wx: i16 = 1;
+                var wx: i8 = 1;
                 while (wx < gen.MAP_W - 1) : (wx += 1) {
                     const raw = gen.rawTile(fl, wx, wy, self.seed);
-                    switch (raw) {
-                        .chest, .ration, .meat_raw, .dew, .dew_vial, .ring, .key, .potion, .scroll, .gold, .door_locked, .secret_door => {
-                            self.floor_state.setAltered(wx, wy);
-                        },
-                        .rose => {
-                            if (self.ghost_done or self.hasRose()) {
-                                self.floor_state.setAltered(wx, wy);
-                            }
-                        },
-                        else => {},
+                    const restore_item = if (raw == .rose)
+                        self.ghost_done or self.hasRose()
+                    else
+                        gen.isFloorPickup(raw) or raw == .door_locked or raw == .secret_door;
+                    if (restore_item) {
+                        self.floor_state.setAltered(wx, wy);
                     }
                 }
             }
@@ -214,7 +284,17 @@ pub const World = struct {
             self.py = st.y;
         }
 
-        self.enemies.spawnFloor(fl, self.seed, &self.floor_state, &self.rng, self.ghost_done);
+    }
+
+    pub noinline fn spawnCurrentFloor(self: *World) void {
+        self.enemies.spawnFloor(self.floor, self.seed, &self.floor_state, &self.rng, self.ghost_done, self.goo_defeated, self.tengu_phase);
+    }
+
+    // Keep floor transitions behind one call while allowing startup to split
+    // the two stack-heavy phases into separate calls.
+    pub noinline fn enterFloor(self: *World, fl: u8, from_below: bool) void {
+        self.prepareFloor(fl, from_below);
+        self.spawnCurrentFloor();
     }
 
     pub fn setQuickSlot(self: *World, which: u8, bag_idx: usize) void {
@@ -233,11 +313,7 @@ pub const World = struct {
         const idx = if (which == 1) self.quick1 else self.quick2;
         if (idx == 255) {
             if (self.weapon.kind == .bow or (self.weapon.kind == .wand_missile and self.weapon.count > 0)) {
-                self.aiming = true;
-                self.aim_slot = 255;
-                self.aim_x = self.px;
-                self.aim_y = self.py;
-                self.auto_walking = false;
+                self.beginAiming(255);
             }
             return;
         }
@@ -246,12 +322,34 @@ pub const World = struct {
         }
     }
 
+    // Every ranged item starts from the hero's current tile and stops auto-walk.
+    fn beginAiming(self: *World, slot: usize) void {
+        self.aiming = true;
+        self.aim_slot = slot;
+        self.aim_x = self.px;
+        self.aim_y = self.py;
+        self.auto_walking = false;
+    }
+
     fn potionIndex(k: gen.ItemKind) u8 {
         return @intFromEnum(k) - @intFromEnum(gen.ItemKind.pot_heal);
     }
 
     fn scrollIndex(k: gen.ItemKind) u8 {
         return @intFromEnum(k) - @intFromEnum(gen.ItemKind.scr_upgrade);
+    }
+
+    fn rotatedVisual(self: *const World, idx: u8) u8 {
+        // rot_a is seeded as either +1 or -1 modulo six; keep the result in
+        // range with one comparison instead of general modulo arithmetic.
+        if (self.rot_a == 1) {
+            const sum = idx + self.rot_b;
+            return if (sum >= 6) sum - 6 else sum;
+        }
+        return if (self.rot_b >= idx)
+            self.rot_b - idx
+        else
+            self.rot_b + 6 - idx;
     }
 
     pub fn markPotionId(self: *World, k: gen.ItemKind) void {
@@ -264,41 +362,32 @@ pub const World = struct {
         self.id_scrolls |= (@as(u8, 1) << @intCast(scrollIndex(k)));
     }
 
-    pub fn itemSprite(kind: gen.ItemKind) gfx.Sprite {
-        if (gen.isPotion(kind)) return .potion;
-        if (gen.isScroll(kind)) return .scroll;
-        if (gen.isSeed(kind)) return .seed;
-        return switch (kind) {
-            .ration => .ration,
-            .meat_raw => .meat_raw,
-            .meat_cooked => .meat_cooked,
-            .meat_stewed => .meat_stewed,
-            .wand_missile => .wand_missile,
-            .wand_regrowth => .wand_regrowth,
-            .dew_vial => .dew_vial,
-            .ring_agility, .ring_accuracy, .ring_protection, .ring_elements, .ring_wealth => .ring,
-            .sword => .sword,
-            .spear => .spear,
-            .dagger => .dagger,
-            .bow => .bow,
-            .cloak => .cloak,
-            .armor_cloth => .armor_cloth,
-            .armor_leather => .armor_leather,
-            .stone => .stone,
-            .seal => .seal,
-            .key => .key,
-            .rose => .rose,
-            else => .empty,
-        };
+    pub noinline fn itemSprite(kind: gen.ItemKind) gfx.Sprite {
+        const value = @intFromEnum(kind);
+        if (value >= 23 and value <= 28) return .potion;
+        if (value >= 29 and value <= 34) return .scroll;
+        if (value >= 19 and value <= 22) return .seed;
+        if (value >= 1 and value <= 6) {
+            return @enumFromInt(@intFromEnum(gfx.Sprite.ration) + value - 1);
+        }
+        if (value == 7) return .dew_vial;
+        if (value >= 8 and value <= 18) {
+            return @enumFromInt(@intFromEnum(gfx.Sprite.sword) + value - 8);
+        }
+        if (value >= 35 and value <= 39) return .ring;
+        if (value >= 40 and value <= 45) {
+            return @enumFromInt(@intFromEnum(gfx.Sprite.bag_seeds) + value - 40);
+        }
+        return .empty;
     }
 
-    pub fn itemNameId(self: *const World, kind: gen.ItemKind) gfx.TextId {
+    pub noinline fn itemNameId(self: *const World, kind: gen.ItemKind) gfx.TextId {
         if (gen.isPotion(kind)) {
             const idx = potionIndex(kind);
             if ((self.id_potions & (@as(u8, 1) << @intCast(idx))) != 0) {
                 return @enumFromInt(@intFromEnum(gfx.TextId.pot_heal) + idx);
             }
-            const visual: u8 = (idx * self.rot_a + self.rot_b) % 6;
+            const visual = self.rotatedVisual(idx);
             return @enumFromInt(@intFromEnum(gfx.TextId.pot_red) + visual);
         }
         if (gen.isScroll(kind)) {
@@ -306,39 +395,17 @@ pub const World = struct {
             if ((self.id_scrolls & (@as(u8, 1) << @intCast(idx))) != 0) {
                 return @enumFromInt(@intFromEnum(gfx.TextId.scr_upgrade) + idx);
             }
-            const visual: u8 = (idx * self.rot_a + self.rot_b) % 6;
+            const visual = self.rotatedVisual(idx);
             return @enumFromInt(@intFromEnum(gfx.TextId.scr_kaunan) + visual);
         }
-        return switch (kind) {
-            .ration => .it_ration,
-            .meat_raw => .it_meat_raw,
-            .meat_cooked => .it_meat_cook,
-            .meat_stewed => .it_meat_stew,
-            .wand_missile => .it_wnd_msl,
-            .wand_regrowth => .it_wnd_grs,
-            .dew_vial => .it_dew_vial,
-            .ring_agility => .it_ring_agility,
-            .ring_accuracy => .it_ring_accuracy,
-            .ring_protection => .it_ring_protection,
-            .ring_elements => .it_ring_elements,
-            .ring_wealth => .it_ring_wealth,
-            .sword => .it_sword,
-            .spear => .it_spear,
-            .dagger => .it_dagger,
-            .bow => .it_bow,
-            .cloak => .it_cloak,
-            .armor_cloth => .it_arm_cloth,
-            .armor_leather => .it_arm_leath,
-            .stone => .it_stone,
-            .seal => .it_seal,
-            .key => .it_key,
-            .rose => .it_rose,
-            .seed_fire => .it_seed_fire,
-            .seed_sun => .it_seed_sun,
-            .seed_ice => .it_seed_ice,
-            .seed_sorrow => .it_seed_sor,
-            else => .it_empty,
-        };
+        const value = @intFromEnum(kind);
+        if (value >= 1 and value <= 22) {
+            return @enumFromInt(@intFromEnum(gfx.TextId.it_ration) + value - 1);
+        }
+        if (value >= 35 and value <= 45) {
+            return @enumFromInt(@intFromEnum(gfx.TextId.it_ring_agility) + value - 35);
+        }
+        return .it_empty;
     }
 
     pub fn addItem(self: *World, kind: gen.ItemKind, qty: u8) bool {
@@ -356,32 +423,201 @@ pub const World = struct {
 
     fn addItemRaw(self: *World, kind: gen.ItemKind, qty: u8) bool {
         if (kind == .none) return false;
-        if (kind == .ration or kind == .meat_raw or kind == .meat_cooked or kind == .meat_stewed or kind == .stone or kind == .key or gen.isPotion(kind) or gen.isScroll(kind) or gen.isSeed(kind)) {
-            for (&self.bag) |*slot| {
-                if (slot.kind == kind) {
-                    slot.count +|= qty;
+        if (self.containerAccepts(kind) and self.storeInContainer(.{ .kind = kind, .count = qty })) {
+            return true;
+        }
+        return self.addToBackpack(.{ .kind = kind, .count = qty });
+    }
+
+    fn addToBackpack(self: *World, incoming: ItemSlot) bool {
+        return insertSlot(&self.bag, incoming, false);
+    }
+
+    fn isStackable(kind: gen.ItemKind) bool {
+        return kind == .ration or kind == .meat_raw or kind == .meat_cooked or kind == .meat_stewed or
+            kind == .stone or kind == .key or gen.isPotion(kind) or gen.isScroll(kind) or gen.isSeed(kind) or
+            kind == .corpse_dust;
+    }
+
+    pub fn isBagItem(kind: gen.ItemKind) bool {
+        return kind == .seed_pouch or kind == .missile_quiver or kind == .wand_holster or kind == .scroll_holder;
+    }
+
+    fn containerAccepts(self: *const World, kind: gen.ItemKind) bool {
+        return switch (self.container_kind) {
+            .seed_pouch => gen.isSeed(kind),
+            .missile_quiver => kind == .stone,
+            .wand_holster => kind == .wand_missile or kind == .wand_regrowth,
+            .scroll_holder => gen.isScroll(kind),
+            else => false,
+        };
+    }
+
+    fn storeInContainer(self: *World, incoming: ItemSlot) bool {
+        return insertSlot(&self.container_items, incoming, true);
+    }
+
+    // Both inventories merge matching stackable items before using an empty
+    // slot. Wands are mergeable only inside a wand holster.
+    fn insertSlot(slots: []ItemSlot, incoming: ItemSlot, allow_wands: bool) bool {
+        if (incoming.kind == .none) return false;
+        const mergeable = isStackable(incoming.kind) or
+            (allow_wands and (incoming.kind == .wand_missile or incoming.kind == .wand_regrowth));
+        if (mergeable) {
+            for (slots) |*slot| {
+                if (slot.kind == incoming.kind and slot.upgrade == incoming.upgrade) {
+                    slot.count +|= incoming.count;
                     return true;
                 }
             }
         }
-        for (&self.bag) |*slot| {
+        for (slots) |*slot| {
             if (slot.kind == .none) {
-                slot.* = .{ .kind = kind, .count = qty, .upgrade = 0 };
+                slot.* = incoming;
                 return true;
             }
         }
         return false;
     }
 
-    fn wealthBonusPercent(self: *const World) u8 {
-        if (self.ring.kind != .ring_wealth) return 0;
-        const pct: u16 = 15 + @as(u16, self.ring.upgrade) * 15;
-        return @intCast(@min(100, pct));
+    fn initShopStock(self: *World) void {
+        const bag_roll: u8 = @intCast(mob.EnemyPool.nextRng(&self.rng) & 3);
+        const potion_roll: u8 = @intCast(mob.EnemyPool.nextRng(&self.rng) % 6);
+        const scroll_roll: u8 = @intCast(mob.EnemyPool.nextRng(&self.rng) % 6);
+        self.shop_stock = .{
+            shopCode(.ration, .ration),
+            shopCode(.ration, .ration),
+            shopCode(@enumFromInt(@intFromEnum(gen.ItemKind.seed_pouch) + bag_roll), .bag),
+            shopCode(@enumFromInt(@intFromEnum(gen.ItemKind.pot_heal) + potion_roll), .potion),
+            shopCode(@enumFromInt(@intFromEnum(gen.ItemKind.scr_upgrade) + scroll_roll), .scroll),
+        };
+        self.shop_for_sale = (1 << SHOP_SIZE) - 1;
     }
 
-    fn scaleGold(self: *const World, amount: u16) u16 {
+    fn shopCode(kind: gen.ItemKind, price_class: ShopPriceClass) u8 {
+        return (@as(u8, @intFromEnum(price_class)) << 6) | (@intFromEnum(kind) & 0x3F);
+    }
+
+    pub fn shopItemKind(code: u8) gen.ItemKind {
+        return @enumFromInt(code & 0x3F);
+    }
+
+    pub fn shopPrice(code: u8, floor: u8) u16 {
+        const price_class: ShopPriceClass = @enumFromInt(code >> 6);
+        const coefficient: u16 = switch (price_class) {
+            .ration => 5,
+            .scroll => 15,
+            .potion => 20,
+            .bag => 30,
+        };
+        return coefficient * @as(u16, floor);
+    }
+
+    pub fn shopIsForSale(self: *const World, idx: usize) bool {
+        if (idx >= SHOP_SIZE) return false;
+        return (self.shop_for_sale & (@as(u8, 1) << @intCast(idx))) != 0;
+    }
+
+    pub fn buyShopItem(self: *World, idx: usize) bool {
+        self.shop_notice = 0;
+        if (idx >= SHOP_SIZE or !self.shopIsForSale(idx)) return false;
+        const stock = self.shop_stock[idx];
+        const kind = shopItemKind(stock);
+        const price = shopPrice(stock, self.floor);
+        if (self.gold < price) {
+            self.shop_notice = 1;
+            return false;
+        }
+        if (isBagItem(kind) and self.container_kind != .none) {
+            self.shop_notice = 2;
+            return false;
+        }
+        if (!self.addItemRaw(kind, 1)) {
+            self.shop_notice = 2;
+            return false;
+        }
+        self.gold -= price;
+        self.shop_for_sale &= ~(@as(u8, 1) << @intCast(idx));
+        if (isBagItem(kind)) self.container_kind = kind;
+        return true;
+    }
+
+    pub fn takeContainerItem(self: *World, idx: usize) bool {
+        if (idx >= INV_SIZE or self.container_items[idx].kind == .none) return false;
+        if (!self.addToBackpack(self.container_items[idx])) return false;
+        self.container_items[idx] = .{};
+        return true;
+    }
+
+    pub fn hasCorpseDust(self: *const World) bool {
+        if (self.corpse_dust_pending) return true;
+        for (self.bag) |slot| if (slot.kind == .corpse_dust and slot.count > 0) return true;
+        return false;
+    }
+
+    fn collectPendingDust(self: *World) void {
+        if (!self.corpse_dust_pending) return;
+        if (self.addToBackpack(.{ .kind = .corpse_dust, .count = 1 })) self.corpse_dust_pending = false;
+    }
+
+    fn consumeCorpseDust(self: *World) void {
+        if (self.corpse_dust_pending) {
+            self.corpse_dust_pending = false;
+            return;
+        }
+        for (&self.bag, 0..) |slot, i| {
+            if (slot.kind == .corpse_dust) {
+                self.consumeSlot(i);
+                return;
+            }
+        }
+    }
+
+    pub fn claimWandReward(self: *World, choice: u8) bool {
+        self.wand_notice = 0;
+        if (self.wand_reward_claimed or !self.hasCorpseDust()) return false;
+        const kind: gen.ItemKind = if (choice == 0) .wand_missile else .wand_regrowth;
+        var reward_added = false;
+        if (self.weapon.kind == kind) {
+            self.weapon.upgrade +|= 1;
+            reward_added = true;
+        } else {
+            for (&self.bag) |*slot| {
+                if (slot.kind == kind) {
+                    slot.upgrade +|= 1;
+                    reward_added = true;
+                    break;
+                }
+            }
+        }
+        if (!reward_added) {
+            reward_added = self.addToBackpack(.{ .kind = kind, .count = 3, .upgrade = 1 });
+        }
+        if (!reward_added) {
+            self.wand_notice = 1;
+            return false;
+        }
+        self.consumeCorpseDust();
+        self.wand_reward_claimed = true;
+        self.wand_dialog = false;
+        self.endPlayerTurn();
+        return true;
+    }
+
+    fn wealthBonusPercent(self: *const World) u8 {
+        if (self.ring.kind != .ring_wealth) return 0;
+        const upgrade = self.ring.upgrade;
+        if (upgrade >= 6) return 100;
+        return 15 + upgrade * 15;
+    }
+
+    // Every current gold source is at most 100, so byte input and a 16-bit
+    // intermediate preserve the rounded result without 32-bit arithmetic.
+    fn scaleGold(self: *const World, amount: u8) u16 {
         const pct = self.wealthBonusPercent();
-        return @intCast(@min(65535, (@as(u32, amount) * (100 + pct) + 50) / 100));
+        const amount16: u16 = amount;
+        const factor: u16 = 100 + @as(u16, pct);
+        return (amount16 * factor + 50) / 100;
     }
 
     pub fn consumeSlot(self: *World, idx: usize) void {
@@ -391,6 +627,7 @@ pub const World = struct {
         } else {
             self.bag[idx] = .{};
         }
+        self.collectPendingDust();
     }
 
     pub fn hasRose(self: *const World) bool {
@@ -423,10 +660,10 @@ pub const World = struct {
     }
 
     pub fn searchAround(self: *World) void {
-        const rad: i16 = if (self.hero == .rogue) 2 else 1;
-        var dy: i16 = -rad;
+        const rad: i8 = if (self.hero == .rogue) 2 else 1;
+        var dy: i8 = -rad;
         while (dy <= rad) : (dy += 1) {
-            var dx: i16 = -rad;
+            var dx: i8 = -rad;
             while (dx <= rad) : (dx += 1) {
                 const wx = self.px + dx;
                 const wy = self.py + dy;
@@ -463,7 +700,7 @@ pub const World = struct {
         return dmg;
     }
 
-    pub fn weaponReach(self: *const World) i16 {
+    pub fn weaponReach(self: *const World) i8 {
         return if (self.weapon.kind == .spear) 2 else 1;
     }
 
@@ -483,7 +720,7 @@ pub const World = struct {
         return true;
     }
 
-    pub fn startAutoWalk(self: *World, wx: i16, wy: i16) void {
+    pub fn startAutoWalk(self: *World, wx: i8, wy: i8) void {
         if (wx == self.px and wy == self.py) {
             self.auto_walking = false;
             _ = self.stepTurn(0, 0, true);
@@ -502,15 +739,19 @@ pub const World = struct {
         }
         for (self.enemies.list) |e| {
             if (e.hp > 0 and e.kind != .none and e.kind != .rat_king and e.kind != .sad_ghost and e.getState() != 4) {
-                if (@abs(@as(i16, e.x) - self.px) <= 3 and @abs(@as(i16, e.y) - self.py) <= 3) {
+                if (@abs(@as(i8, e.x) - self.px) <= 3 and @abs(@as(i8, e.y) - self.py) <= 3) {
                     self.auto_walking = false;
                     return false;
                 }
             }
         }
-        const dx: i16 = if (self.goal_x > self.px) 1 else if (self.goal_x < self.px) -1 else 0;
-        const dy: i16 = if (self.goal_y > self.py) 1 else if (self.goal_y < self.py) -1 else 0;
+        const dx: i8 = if (self.goal_x > self.px) 1 else if (self.goal_x < self.px) -1 else 0;
+        const dy: i8 = if (self.goal_y > self.py) 1 else if (self.goal_y < self.py) -1 else 0;
         const moved = self.stepTurn(dx, dy, false);
+        if (self.ghost_dialog or self.shop_dialog or self.wand_dialog) {
+            self.auto_walking = false;
+            return false;
+        }
         if (!moved or (self.px == self.goal_x and self.py == self.goal_y)) {
             self.auto_walking = false;
             return false;
@@ -523,19 +764,14 @@ pub const World = struct {
         const item = self.bag[idx];
         if (item.kind == .none) return;
 
-        if (action == 2) {
-            if (item.kind == .cloak or item.kind == .rose) return;
-            self.bag[idx] = .{};
-            return;
-        }
-
-        if (action == 1) {
-            if (item.kind == .cloak or item.kind == .rose) return;
-            self.aiming = true;
-            self.aim_slot = idx;
-            self.aim_x = self.px;
-            self.aim_y = self.py;
-            self.auto_walking = false;
+        if (action == 1 or action == 2) {
+            if (item.kind == .cloak or item.kind == .rose or item.kind == .corpse_dust or item.kind == .tengu_mask or isBagItem(item.kind)) return;
+            if (action == 2) {
+                self.bag[idx] = .{};
+                self.collectPendingDust();
+            } else {
+                self.beginAiming(idx);
+            }
             return;
         }
 
@@ -556,21 +792,14 @@ pub const World = struct {
         }
 
         switch (item.kind) {
-            .ration => {
-                self.hunger = @min(150, self.hunger + 90);
-                self.hp = @min(self.max_hp, self.hp + 2);
-                self.consumeSlot(idx);
-                self.endPlayerTurn();
-            },
-            .meat_cooked => {
-                self.hunger = @min(150, self.hunger + 65);
-                self.hp = @min(self.max_hp, self.hp + 3);
-                self.consumeSlot(idx);
-                self.endPlayerTurn();
-            },
-            .meat_stewed => {
-                self.hunger = @min(150, self.hunger + 85);
-                self.hp = @min(self.max_hp, self.hp + 5);
+            .ration, .meat_cooked, .meat_stewed => {
+                const food: struct { hunger: u8, healing: u8 } = switch (item.kind) {
+                    .ration => .{ .hunger = 90, .healing = 2 },
+                    .meat_cooked => .{ .hunger = 65, .healing = 3 },
+                    else => .{ .hunger = 85, .healing = 5 },
+                };
+                self.hunger = @min(150, self.hunger + food.hunger);
+                self.hp = @min(self.max_hp, self.hp + food.healing);
                 self.consumeSlot(idx);
                 self.endPlayerTurn();
             },
@@ -589,38 +818,35 @@ pub const World = struct {
                 }
             },
             .ring_agility, .ring_accuracy, .ring_protection, .ring_elements, .ring_wealth => {
-                const old = self.ring;
-                self.ring = item;
-                self.bag[idx] = old;
+                swapSlots(&self.ring, &self.bag[idx]);
                 self.endPlayerTurn();
             },
             .cloak => {
                 _ = self.activateCloak();
             },
             .sword, .spear, .dagger => {
-                const old = self.weapon;
-                self.weapon = item;
-                self.bag[idx] = old;
+                swapSlots(&self.weapon, &self.bag[idx]);
                 self.endPlayerTurn();
             },
             .armor_cloth, .armor_leather => {
-                const old = self.armor;
-                self.armor = item;
-                self.bag[idx] = old;
+                swapSlots(&self.armor, &self.bag[idx]);
                 self.endPlayerTurn();
             },
             .wand_missile, .wand_regrowth, .stone, .seed_fire, .seed_sun, .seed_ice, .seed_sorrow => {
-                self.aiming = true;
-                self.aim_slot = idx;
-                self.aim_x = self.px;
-                self.aim_y = self.py;
-                self.auto_walking = false;
+                self.beginAiming(idx);
             },
             else => {},
         }
     }
 
-    fn applyPotionEffect(self: *World, kind: gen.ItemKind, tx: i16, ty: i16) void {
+    // Equipment and bag slots exchange the full item state, including charges/upgrades.
+    fn swapSlots(a: *ItemSlot, b: *ItemSlot) void {
+        const old = a.*;
+        a.* = b.*;
+        b.* = old;
+    }
+
+    fn applyPotionEffect(self: *World, kind: gen.ItemKind, tx: i8, ty: i8) void {
         switch (kind) {
             .pot_heal => {
                 self.hp = self.max_hp;
@@ -633,11 +859,7 @@ pub const World = struct {
                 for (&self.bag) |*s| if (s.kind == .meat_raw) {
                     s.kind = .meat_cooked;
                 };
-                for (&self.enemies.list, 0..) |*e, i| {
-                    if (e.hp > 0 and e.kind != .none and e.kind != .sad_ghost and @abs(@as(i16, e.x) - tx) <= 1 and @abs(@as(i16, e.y) - ty) <= 1) {
-                        self.damageEnemy(i, 9, false);
-                    }
-                }
+                self.affectSplashEnemies(tx, ty, true);
             },
             .pot_gas => {
                 self.gas_x = @intCast(tx);
@@ -648,18 +870,27 @@ pub const World = struct {
                 self.invis_turns = 6;
             },
             .pot_frost => {
-                for (&self.enemies.list) |*e| {
-                    if (e.hp > 0 and e.kind != .none and e.kind != .sad_ghost and @abs(@as(i16, e.x) - tx) <= 1 and @abs(@as(i16, e.y) - ty) <= 1) {
-                        e.setFrozen(true);
-                        e.setTimer(4);
-                    }
-                }
+                self.affectSplashEnemies(tx, ty, false);
             },
             .pot_pure => {
                 self.pure_turns = 8;
                 self.caustic = 0;
             },
             else => {},
+        }
+    }
+
+    // Flame and frost share the same 3x3 target scan; only the effect differs.
+    fn affectSplashEnemies(self: *World, tx: i8, ty: i8, burn: bool) void {
+        for (&self.enemies.list, 0..) |*e, i| {
+            if (e.hp == 0 or e.kind == .none or e.kind == .sad_ghost or
+                @abs(@as(i8, e.x) - tx) > 1 or @abs(@as(i8, e.y) - ty) > 1) continue;
+            if (burn) {
+                self.damageEnemy(i, 9, false);
+            } else {
+                e.setFrozen(true);
+                e.setTimer(4);
+            }
         }
     }
 
@@ -682,12 +913,7 @@ pub const World = struct {
                 }
             },
             .scr_lullaby => {
-                for (&self.enemies.list) |*e| {
-                    if (e.hp > 0 and e.kind != .none and e.kind != .sad_ghost and @abs(@as(i16, e.x) - self.px) <= 8 and @abs(@as(i16, e.y) - self.py) <= 5) {
-                        e.setState(4);
-                        e.setTimer(6);
-                    }
-                }
+                self.setNearbyEnemyState(4, 6);
             },
             .scr_tele => {
                 const r_idx: usize = @intCast(mob.EnemyPool.nextRng(&self.rng) & 3);
@@ -696,11 +922,7 @@ pub const World = struct {
                 self.py = rm.cy();
             },
             .scr_rage => {
-                for (&self.enemies.list) |*e| {
-                    if (e.hp > 0 and e.kind != .none and e.kind != .sad_ghost and @abs(@as(i16, e.x) - self.px) <= 8 and @abs(@as(i16, e.y) - self.py) <= 5) {
-                        e.setState(5);
-                    }
-                }
+                self.setNearbyEnemyState(5, 0);
             },
             .scr_rechg => {
                 if (self.hero == .mage and self.weapon.kind == .wand_missile) self.weapon.count = 4;
@@ -718,8 +940,19 @@ pub const World = struct {
         }
     }
 
-    fn triggerPlantAt(self: *World, tx: i16, ty: i16, on_hero: bool) void {
-        if (self.plant_kind == .none or @as(i16, self.plant_x) != tx or @as(i16, self.plant_y) != ty) return;
+    // Shared range and eligibility checks for scrolls that alter nearby foes.
+    // A zero timer preserves the enemy's existing timer, as the rage scroll did.
+    fn setNearbyEnemyState(self: *World, state: u8, timer: u8) void {
+        for (&self.enemies.list) |*e| {
+            if (e.hp > 0 and e.kind != .none and e.kind != .sad_ghost and @abs(@as(i8, e.x) - self.px) <= 8 and @abs(@as(i8, e.y) - self.py) <= 5) {
+                e.setState(state);
+                if (timer != 0) e.setTimer(timer);
+            }
+        }
+    }
+
+    fn triggerPlantAt(self: *World, tx: i8, ty: i8, on_hero: bool) void {
+        if (self.plant_kind == .none or @as(i8, self.plant_x) != tx or @as(i8, self.plant_y) != ty) return;
         const pk = self.plant_kind;
         self.plant_kind = .none;
 
@@ -738,7 +971,7 @@ pub const World = struct {
         }
     }
 
-    pub fn fireAtTarget(self: *World, tx: i16, ty: i16) void {
+    pub fn fireAtTarget(self: *World, tx: i8, ty: i8) void {
         self.aiming = false;
         self.aim_x = tx;
         self.aim_y = ty;
@@ -751,22 +984,20 @@ pub const World = struct {
         else
             .none;
 
-        if (kind == .bow) {
-            if (self.enemies.enemyAt(tx, ty)) |e_idx| {
-                const surprise = self.isHeroHidden();
-                const dmg: u8 = 4 + self.lvl + (if (surprise) @as(u8, 3) else 0);
-                self.damageEnemy(e_idx, dmg, false);
+        if (kind == .bow or kind == .wand_missile) {
+            const is_bow = kind == .bow;
+            if (!is_bow) {
+                if (self.aim_slot == 255 and self.weapon.count > 0) self.weapon.count -= 1;
+                if (self.aim_slot < INV_SIZE and self.bag[self.aim_slot].count > 0) self.bag[self.aim_slot].count -= 1;
             }
-            self.endPlayerTurn();
-            return;
-        }
-
-        if (kind == .wand_missile) {
-            if (self.aim_slot == 255 and self.weapon.count > 0) self.weapon.count -= 1;
-            if (self.aim_slot < INV_SIZE and self.bag[self.aim_slot].count > 0) self.bag[self.aim_slot].count -= 1;
-
             if (self.enemies.enemyAt(tx, ty)) |e_idx| {
-                const dmg: u8 = 7 + self.lvl + self.weapon.upgrade * 2;
+                const dmg: u8 = if (is_bow) blk: {
+                    const surprise = self.isHeroHidden();
+                    break :blk 4 + self.lvl + (if (surprise) @as(u8, 3) else 0);
+                } else blk: {
+                    const wand_upgrade = if (self.aim_slot == 255) self.weapon.upgrade else self.bag[self.aim_slot].upgrade;
+                    break :blk 7 + self.lvl + wand_upgrade * 2;
+                };
                 self.damageEnemy(e_idx, dmg, false);
             }
             self.endPlayerTurn();
@@ -775,15 +1006,16 @@ pub const World = struct {
 
         if (kind == .wand_regrowth) {
             if (self.aim_slot < INV_SIZE and self.bag[self.aim_slot].count > 0) self.bag[self.aim_slot].count -= 1;
-            const dx: i16 = if (tx > self.px) 1 else if (tx < self.px) -1 else 0;
-            const dy: i16 = if (ty > self.py) 1 else if (ty < self.py) -1 else 0;
-            var step: i16 = 1;
-            while (step <= 3) : (step += 1) {
+            const wand_upgrade = if (self.aim_slot == 255) self.weapon.upgrade else self.bag[self.aim_slot].upgrade;
+            const dx: i8 = if (tx > self.px) 1 else if (tx < self.px) -1 else 0;
+            const dy: i8 = if (ty > self.py) 1 else if (ty < self.py) -1 else 0;
+            var step: i8 = 1;
+            while (step <= 3 + @as(i8, @intCast(wand_upgrade))) : (step += 1) {
                 const cx = self.px + dx * step;
                 const cy = self.py + dy * step;
-                var oy: i16 = -1;
+                var oy: i8 = -1;
                 while (oy <= 1) : (oy += 1) {
-                    var ox: i16 = -1;
+                    var ox: i8 = -1;
                     while (ox <= 1) : (ox += 1) {
                         if (@abs(ox) + @abs(oy) <= step - 1) {
                             const gx = cx + ox;
@@ -856,12 +1088,29 @@ pub const World = struct {
         }
     }
 
+    // Contact and attack interactions use the same NPC quest/dialog transitions.
+    fn tryOpenNpcDialog(self: *World, kind: mob.EnemyKind) bool {
+        switch (kind) {
+            .sad_ghost => {
+                self.ghost_dialog = true;
+            },
+            .shopkeeper => {
+                self.shop_dialog = true;
+                self.shop_notice = 0;
+            },
+            .wandmaker => {
+                self.wand_dialog = true;
+                if (!self.wand_quest_accepted and !self.wand_reward_claimed) self.corpse_dust_owed = true;
+                self.wand_quest_accepted = true;
+            },
+            else => return false,
+        }
+        return true;
+    }
+
     fn damageEnemy(self: *World, idx: usize, dmg: u8, physical: bool) void {
         const e = &self.enemies.list[idx];
-        if (e.kind == .sad_ghost) {
-            self.ghost_dialog = true;
-            return;
-        }
+        if (self.tryOpenNpcDialog(e.kind)) return;
         if (physical) self.invis_turns = 0;
         var dealt = dmg;
         if (self.ring.kind == .ring_accuracy) {
@@ -869,24 +1118,75 @@ pub const World = struct {
             dealt +|= self.ring.upgrade;
         }
 
+        if (e.kind == .tengu and self.tengu_phase == 1) {
+            if (e.hp <= 100 or dealt >= e.hp - 100) {
+                e.hp = 100;
+                e.max_hp = 100;
+                e.x = 18;
+                e.y = 7;
+                self.tengu_phase = 2;
+                self.floor_state.tengu_arena_expanded = true;
+                self.enemies.tengu = .{ .phase = 2 };
+                self.px = 12;
+                self.py = 7;
+            } else {
+                e.hp -= dealt;
+            }
+            return;
+        }
+
         if (e.hp <= dealt) {
-            const was_goo = (e.kind == .goo);
-            const drop_gold: u16 = switch (e.kind) {
-                .gnoll => 10 + (mob.EnemyPool.nextRng(&self.rng) & 15),
-                .crab => 4 + (mob.EnemyPool.nextRng(&self.rng) & 7),
-                .goo => 100,
-                else => if ((mob.EnemyPool.nextRng(&self.rng) & 1) == 0) 3 else 0,
-            };
-            self.gold +|= self.scaleGold(drop_gold);
+            const dead_x: i8 = e.x;
+            const dead_y: i8 = e.y;
+            const dead_kind = e.kind;
             e.hp = 0;
             e.kind = .none;
-            self.gainXp(if (was_goo) 20 else 4);
-            if (was_goo) self.victory = true;
+            self.resolveEnemyDeath(dead_kind, dead_x, dead_y, false);
         } else {
             e.hp -= dealt;
             if (physical) {
                 self.enemies.onEnemyDamaged(idx, self.floor, self.seed, &self.floor_state);
             }
+        }
+    }
+
+    fn resolveEnemyDeath(self: *World, kind: mob.EnemyKind, dead_x: i8, dead_y: i8, from_enemy_turn: bool) void {
+        // Enemy-versus-enemy and gas kills keep their existing reduced reward:
+        // gnolls drop 15 gold and Goo grants its boss XP/flag.
+        if (from_enemy_turn) {
+            if (kind == .gnoll) self.gold +|= self.scaleGold(15);
+            if (kind == .goo) {
+                self.gainXp(20);
+                self.goo_defeated = true;
+            }
+            return;
+        }
+
+        const drop_gold: u8 = switch (kind) {
+            .gnoll => 10 + @as(u8, @intCast(mob.EnemyPool.nextRng(&self.rng) & 15)),
+            .crab => 4 + @as(u8, @intCast(mob.EnemyPool.nextRng(&self.rng) & 7)),
+            .goo => 100,
+            .skeleton => 6 + @as(u8, @intCast(mob.EnemyPool.nextRng(&self.rng) & 7)),
+            else => if ((mob.EnemyPool.nextRng(&self.rng) & 1) == 0) 3 else 0,
+        };
+        self.gold +|= self.scaleGold(drop_gold);
+        self.gainXp(if (kind == .goo or kind == .tengu) 20 else 4);
+
+        if (kind == .goo) self.goo_defeated = true;
+        if (kind == .tengu) {
+            self.tengu_defeated = true;
+            self.has_tengu_mask = true;
+            self.victory = true;
+        }
+        if (kind == .skeleton) {
+            self.skeleton_blast_x = @intCast(dead_x);
+            self.skeleton_blast_y = @intCast(dead_y);
+            self.skeleton_blast_timer = 2;
+            if (self.corpse_dust_owed and !self.hasCorpseDust()) {
+                self.corpse_dust_owed = false;
+                if (!self.addItemRaw(.corpse_dust, 1)) self.corpse_dust_pending = true;
+            }
+            if (@abs(dead_x - self.px) <= 1 and @abs(dead_y - self.py) <= 1) self.applyDamage(4, true);
         }
     }
 
@@ -901,7 +1201,7 @@ pub const World = struct {
         }
     }
 
-    pub fn stepTurn(self: *World, dx: i16, dy: i16, wait_turn: bool) bool {
+    pub fn stepTurn(self: *World, dx: i8, dy: i8, wait_turn: bool) bool {
         if (self.game_over or self.victory) return false;
         self.defending = false;
 
@@ -921,10 +1221,7 @@ pub const World = struct {
             (gen.tileAt(self.floor, self.px, self.py, self.seed, &self.floor_state) == .door_open);
 
         if (self.enemies.enemyAt(nx, ny)) |e_idx| {
-            if (self.enemies.list[e_idx].kind == .sad_ghost) {
-                self.ghost_dialog = true;
-                return true;
-            }
+            if (self.tryOpenNpcDialog(self.enemies.list[e_idx].kind)) return true;
             self.damageEnemy(e_idx, self.weaponDamage(surprise), true);
             self.endPlayerTurn();
             return true;
@@ -983,7 +1280,7 @@ pub const World = struct {
 
         self.triggerPlantAt(nx, ny, true);
 
-        if (tile == .stairs_down and self.floor < 5) {
+        if (tile == .stairs_down and self.floor < gen.MAX_FLOORS) {
             self.enterFloor(self.floor + 1, false);
             return true;
         }
@@ -993,44 +1290,43 @@ pub const World = struct {
             return true;
         }
 
-        if (tile == .water) {
-            self.caustic = 0;
-        } else if (tile == .grass_high) {
-            self.floor_state.setAltered(nx, ny);
-            const r = mob.EnemyPool.nextRng(&self.rng);
-            if ((r & 1) == 0) self.collectDew();
-            if ((r & 3) == 1) _ = self.addItem(gen.rollSeed(self.floor, nx, ny, self.seed), 1);
-        } else if (tile == .dew) {
-            self.floor_state.setAltered(nx, ny);
-            self.collectDew();
-        } else if (tile == .gold) {
-            self.floor_state.setAltered(nx, ny);
-            const amt: u16 = 12 + (gen.hash2d(nx, ny, self.seed) & 15);
-            self.gold +|= self.scaleGold(amt);
-        } else if (tile == .dew_vial) {
-            if (self.addItem(.dew_vial, 0)) self.floor_state.setAltered(nx, ny);
-        } else if (tile == .ring) {
-            const ring = gen.rollRing(self.floor, nx, ny, self.seed);
-            if (self.addItem(ring, 1)) self.floor_state.setAltered(nx, ny);
-        } else if (tile == .ration or tile == .meat_raw or tile == .key or tile == .rose or tile == .potion or tile == .scroll) {
-            const k: gen.ItemKind = switch (tile) {
-                .ration => .ration,
-                .meat_raw => .meat_raw,
-                .key => .key,
-                .rose => .rose,
-                .potion => gen.rollGroundItem(self.floor, nx, ny, self.seed, true),
-                .scroll => gen.rollGroundItem(self.floor, nx, ny, self.seed, false),
-                else => .none,
-            };
-            if (self.addItem(k, 1)) {
+        switch (tile) {
+            .water => self.caustic = 0,
+            .grass_high => {
                 self.floor_state.setAltered(nx, ny);
-            }
-        } else if (tile == .chest) {
-            const is_vault = self.floor < 5 and gen.getRoom(self.floor, self.seed, 5).contains(nx, ny);
-            const loot = gen.rollChestLoot(self.floor, nx, ny, self.seed, is_vault);
-            if (self.addItem(loot, 1)) {
+                const r = mob.EnemyPool.nextRng(&self.rng);
+                if ((r & 1) == 0) self.collectDew();
+                if ((r & 3) == 1) _ = self.addItem(gen.rollSeed(self.floor, nx, ny, self.seed), 1);
+            },
+            .dew => {
                 self.floor_state.setAltered(nx, ny);
-            }
+                self.collectDew();
+            },
+            .gold => {
+                self.floor_state.setAltered(nx, ny);
+                const amt: u8 = 12 + @as(u8, @intCast(gen.hash2d(@as(i16, nx), @as(i16, ny), self.seed) & 15));
+                self.gold +|= self.scaleGold(amt);
+            },
+            .dew_vial => self.collectGroundItem(.dew_vial, 0, nx, ny),
+            .ring => self.collectGroundItem(gen.rollRing(self.floor, nx, ny, self.seed), 1, nx, ny),
+            .ration, .meat_raw, .key, .rose, .potion, .scroll => {
+                const kind: gen.ItemKind = switch (tile) {
+                    .ration => .ration,
+                    .meat_raw => .meat_raw,
+                    .key => .key,
+                    .rose => .rose,
+                    .potion => gen.rollGroundItem(self.floor, nx, ny, self.seed, true),
+                    .scroll => gen.rollGroundItem(self.floor, nx, ny, self.seed, false),
+                    else => unreachable,
+                };
+                self.collectGroundItem(kind, 1, nx, ny);
+            },
+            .chest => {
+                const is_vault = self.floor < 5 and gen.getRoom(self.floor, self.seed, 5).contains(nx, ny);
+                const loot = gen.rollChestLoot(self.floor, nx, ny, self.seed, is_vault);
+                self.collectGroundItem(loot, 1, nx, ny);
+            },
+            else => {},
         }
 
         self.endPlayerTurn();
@@ -1044,6 +1340,10 @@ pub const World = struct {
                 return;
             }
         }
+    }
+
+    fn collectGroundItem(self: *World, kind: gen.ItemKind, qty: u8, wx: i8, wy: i8) void {
+        if (self.addItem(kind, qty)) self.floor_state.setAltered(wx, wy);
     }
 
     fn endPlayerTurn(self: *World) void {
@@ -1105,16 +1405,31 @@ pub const World = struct {
             &self.rng,
         );
 
-        self.gold +|= self.scaleGold(outcome.gold_dropped);
+        var dead_idx: usize = 0;
+        while (dead_idx < mob.MAX_ENEMIES) : (dead_idx += 1) {
+            if ((outcome.dead_mask & (@as(u8, 1) << @intCast(dead_idx))) == 0) continue;
+            const e = &self.enemies.list[dead_idx];
+            const kind = e.kind;
+            const dead_x: i8 = e.x;
+            const dead_y: i8 = e.y;
+            e.kind = .none;
+            self.resolveEnemyDeath(kind, dead_x, dead_y, true);
+        }
+
+        if (outcome.pull_dx != 0 or outcome.pull_dy != 0) {
+            const pulled_x = self.px + @as(i8, outcome.pull_dx);
+            const pulled_y = self.py + @as(i8, outcome.pull_dy);
+            const pull_tile = gen.tileAt(self.floor, pulled_x, pulled_y, self.seed, &self.floor_state);
+            if (gen.isWalkable(pull_tile) and pull_tile != .door_closed and !self.enemies.isOccupied(pulled_x, pulled_y)) {
+                self.px = pulled_x;
+                self.py = pulled_y;
+            }
+        }
 
         if (self.plant_kind != .none and self.enemies.enemyAt(self.plant_x, self.plant_y) != null) {
             self.triggerPlantAt(self.plant_x, self.plant_y, false);
         }
 
-        if (outcome.goo_killed) {
-            self.gainXp(20);
-            self.victory = true;
-        }
         if (outcome.apply_caustic and self.pure_turns == 0) {
             self.caustic = 3;
         }

@@ -109,6 +109,19 @@ pub fn poll_nav(nav: *NavState) NavEvent {
     if (ax > 280) raw_dx = 1 else if (ax < -280) raw_dx = -1;
     if (ay < -250) raw_dy = -1 else if (ay > 280) raw_dy = 1;
 
+    // A screen can open while the stick is still held. Require three
+    // consecutive centered samples before accepting a new direction so one
+    // noisy ADC sample cannot immediately start scrolling the new screen.
+    if ((nav.hold_ticks & 0x80) != 0) {
+        if (raw_dx == 0 and raw_dy == 0) {
+            const centered_reads = nav.hold_ticks & 0x7F;
+            nav.hold_ticks = if (centered_reads >= 2) 0 else 0x80 | (centered_reads + 1);
+        } else {
+            nav.hold_ticks = 0x80;
+        }
+        return .{ .dx = 0, .dy = 0, .click = click };
+    }
+
     if (raw_dx == 0 and raw_dy == 0) {
         nav.hold_ticks = 0;
         return .{ .dx = 0, .dy = 0, .click = click };
@@ -204,6 +217,16 @@ fn set_cursor(page: u8, col: u8) void {
     cmd(16 | (col >> 4));
 }
 
+fn begin_data_stream(page: u8, col: u8) bool {
+    set_cursor(page, col);
+    if (!twi_start()) return false;
+    if (!twi_write(120) or !twi_write(64)) {
+        twi_stop();
+        return false;
+    }
+    return true;
+}
+
 inline fn telegraph_col(col_idx: u8, edge_mask: u8) u8 {
     var b: u8 = 0;
     if ((edge_mask & 1) != 0 and col_idx == 0) b |= 0xFF;
@@ -214,17 +237,11 @@ inline fn telegraph_col(col_idx: u8, edge_mask: u8) u8 {
 }
 
 pub fn stream_sprite_ex(page: u8, grid_x: u8, sp: gfx.Sprite, focused: bool, edge_mask: u8) void {
-    set_cursor(page, grid_x << 3);
-    if (!twi_start()) return;
-    if (!twi_write(120) or !twi_write(64)) {
-        twi_stop();
-        return;
-    }
+    if (!begin_data_stream(page, grid_x << 3)) return;
 
-    const bytes = gfx.sprite_bytes(sp);
     var i: u8 = 0;
     while (i < 8) : (i += 1) {
-        var pix = bytes[i];
+        var pix = gfx.sprite_byte(sp, i);
         if (edge_mask != 0) pix ^= telegraph_col(i, edge_mask);
         if (focused) pix ^= gfx.focus_col(i);
         _ = twi_write(pix);
@@ -237,17 +254,11 @@ pub fn stream_sprite(page: u8, grid_x: u8, sp: gfx.Sprite, focused: bool) void {
 }
 
 pub fn stream_char_inv(page: u8, col: u8, ch: u8, inv: bool) void {
-    set_cursor(page, col);
-    if (!twi_start()) return;
-    if (!twi_write(120) or !twi_write(64)) {
-        twi_stop();
-        return;
-    }
+    if (!begin_data_stream(page, col)) return;
 
-    const g = gfx.glyph(ch);
     var i: u8 = 0;
     while (i < 6) : (i += 1) {
-        const base: u8 = if (i < 5) g[i] else 0;
+        const base: u8 = if (i < 5) gfx.glyph_byte(ch, i) else 0;
         _ = twi_write(if (inv) ~base else base);
     }
     twi_stop();
@@ -258,11 +269,9 @@ pub fn stream_char(page: u8, col: u8, ch: u8) void {
 }
 
 pub fn stream_text_inv(page: u8, col_in: u8, id: gfx.TextId, inv: bool) u8 {
+    var reader = gfx.TextReader.init(id);
     var c = col_in;
-    var idx: u8 = 0;
-    while (idx < 24) : (idx += 1) {
-        const ch = gfx.textChar(id, idx);
-        if (ch == 0) break;
+    while (reader.next()) |ch| {
         stream_char_inv(page, c, ch, inv);
         c += 6;
     }
